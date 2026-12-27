@@ -1,0 +1,25 @@
+name: BlackFX Realtime Transport Checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'live_engine/**'
+      - '.github/workflows/live-check.yml'
+permissions:
+  contents: read
+jobs:
+  windows-live:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native realtime transport (no driver deployment)
+        shell: pwsh
+        run: |
+          cmake -S live_engine -B build/live -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/live --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Live buffer and DSP regression tests
+        run: ctest --test-dir build/live -C Release --output-on-failure -V
