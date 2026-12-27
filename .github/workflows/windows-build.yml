@@ -1,0 +1,88 @@
+name: Build BlackFX Direct Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - 'version_info.txt'
+      - 'installer.iss'
+      - '.github/workflows/windows-build.yml'
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+      - name: Build portable EXE
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name BlackFXDirect --version-file version_info.txt main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check portable build
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'dist/BlackFXDirect.exe')) { throw 'Missing EXE' }
+          $p = Start-Process -FilePath 'dist/BlackFXDirect.exe' -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(30000)) { $p.Kill(); throw 'Smoke test timed out' }
+          if ($p.ExitCode -ne 0) { throw "Smoke test exit $($p.ExitCode)" }
+      - name: Optional installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            & $iscc installer.iss
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host 'Inno Setup unavailable; portable EXE is the deliverable.'
+          }
+      - name: SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            $sum = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$sum  $($_.Name)"
+          } | Out-File dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackFX-Direct-Windows-x64
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+            README.md
+          if-no-files-found: error
+  public-release:
+    if: github.ref == 'refs/heads/main'
+    needs: windows-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BlackFX-Direct-Windows-x64
+          path: package
+      - name: Publish first validated experimental release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v4.0.0-direct
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release already exists. Leaving it unchanged; use the new run artifact.'
+            exit 0
+          fi
+          test -f package/dist/BlackFXDirect.exe
+          (cd package/dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$tag" package/dist/*.exe package/dist/SHA256SUMS.txt --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title 'BlackFX Studio 4.0 Direct — Windows x64' --notes 'Edición experimental. Requiere Equalizer APO instalado por separado. No usa VB-CABLE. El ejecutable no incluye un controlador virtual ni tiene firma Authenticode. Consulta README.md para instalar y probar la integración.'

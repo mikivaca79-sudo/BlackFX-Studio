@@ -1,0 +1,22 @@
+test_advanced (test_direct.DSPTests.test_advanced) ... ok
+test_bell (test_direct.DSPTests.test_bell) ... ok
+test_bypass_master (test_direct.DSPTests.test_bypass_master) ... ok
+test_config_roundtrip (test_direct.DSPTests.test_config_roundtrip) ... ok
+test_flat (test_direct.DSPTests.test_flat) ... ok
+test_no_capture (test_direct.DSPTests.test_no_capture) ... ok
+test_validation (test_direct.DSPTests.test_validation) ... ok
+test_real_tk (test_direct.GUITest.test_real_tk) ... ok
+test_apply_and_disable (test_direct.IntegrationTests.test_apply_and_disable) ... ok
+test_attach_preserve (test_direct.IntegrationTests.test_attach_preserve) ... ok
+test_detach_exact (test_direct.IntegrationTests.test_detach_exact) ... ok
+test_external_change (test_direct.IntegrationTests.test_external_change) ... ok
+test_malformed_block (test_direct.IntegrationTests.test_malformed_block) ... ok
+test_no_attach_no_write (test_direct.IntegrationTests.test_no_attach_no_write) ... ok
+test_refuse_colliding_file (test_direct.IntegrationTests.test_refuse_colliding_file) ... ok
+test_refuse_utf16 (test_direct.IntegrationTests.test_refuse_utf16) ... ok
+test_user_edits_managed_block (test_direct.IntegrationTests.test_user_edits_managed_block) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 0.251s
+
+OK
