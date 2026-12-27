@@ -1,0 +1,98 @@
+name: Build BlackFX Native Engine Preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'native_studio/**'
+      - '.github/workflows/native-build.yml'
+permissions:
+  contents: read
+jobs:
+  windows-native:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: native_studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build original C++ DSP and WASAPI backend
+        shell: pwsh
+        run: |
+          cmake -S native -B build/native -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/native --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native regression tests
+        run: ctest --test-dir build/native -C Release --output-on-failure -V
+      - name: Python bridge, WAV and GUI tests
+        run: python -m unittest discover -s tests -v
+      - name: Build self-contained Windows EXE
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name BlackFXNative --version-file version_info.txt --add-binary "build/native/Release/blackfx_engine.dll;." main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify packaged engine and GUI startup
+        shell: pwsh
+        run: |
+          $p=Start-Process -FilePath 'dist/BlackFXNative.exe' -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(30000)) { $p.Kill(); throw 'Smoke test timed out' }
+          if ($p.ExitCode -ne 0) { throw "Smoke test exit $($p.ExitCode)" }
+      - name: Build standard-user installer (no driver or external audio package)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { throw 'Inno Setup 6 unavailable' }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path 'dist/BlackFXNative_Setup.exe')) { throw 'Missing installer' }
+      - name: SHA256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            $sum = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$sum  $($_.Name)"
+          } | Out-File dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackFX-Native-Windows-x64
+          path: |
+            native_studio/dist/*.exe
+            native_studio/dist/SHA256SUMS.txt
+            native_studio/README.md
+            native_studio/INVESTIGACION.md
+          if-no-files-found: error
+  native-release:
+    if: github.ref == 'refs/heads/main'
+    needs: windows-native
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BlackFX-Native-Windows-x64
+          path: package
+      - name: Publish native preview after successful tests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v5.0.0-native-preview
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release exists; keeping previous validated assets.'
+            exit 0
+          fi
+          test -f package/dist/BlackFXNative.exe
+          test -f package/dist/BlackFXNative_Setup.exe
+          (cd package/dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$tag" package/dist/*.exe package/dist/SHA256SUMS.txt --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --title 'BlackFX Studio 5.0 Native — Engine Preview' --notes 'Preview independiente del DSP original C++17. Reproduce y exporta WAV PCM; usa WASAPI compartido para su propio audio. No instala Equalizer APO, VB-CABLE ni drivers, no modifica las rutas de Windows y no requiere admin. No procesa aún el audio del resto del sistema. Ejecutable sin firma Authenticode. Las pruebas de hardware real y el dispositivo virtual firmado están pendientes.'
