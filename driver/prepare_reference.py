@@ -36,9 +36,15 @@ def match(s, pattern, new="", count=1):
 def prepare(root):
     source = root / SAMPLE
     changes = {}
+    encodings = {}
 
     def read(path):
-        return (source / path).read_text(encoding="utf-8-sig")
+        raw = (source / path).read_bytes()
+        # .inx is UTF-16LE with BOM in the WDK checkout. The GitHub API
+        # can expose it as UTF-8 when inspecting text; preserve disk encoding.
+        encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+        encodings[path] = encoding
+        return raw.decode(encoding).replace("\r\n", "\n")
 
     def save(path, text):
         changes[path] = text
@@ -152,7 +158,7 @@ def prepare(root):
     if "48KHz, 16-bit, stereo" not in read("Filters/speakerwavtable.h"):
         raise ValueError("Unexpected WaveRT sample format")
     for path, s in changes.items():
-        (source / path).write_text(s, encoding="utf-8", newline="\n")
+        (source / path).write_text(s, encoding=encodings[path], newline="\n")
     # The target name and INF file should agree. No second INF left in the project.
     (source / "Main/SimpleAudioSample.inx").rename(source / "Main/BlackFXAudio.inx")
     print("PASS: reference adapted (render only, storage/tone sources excluded, unique PnP identity, Windows 11 floor retained).")

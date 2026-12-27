@@ -20,6 +20,7 @@ jobs:
           ref: bc620750290b6bd463a8168ade5e54255ab9cac7
           path: wdk-reference
           persist-credentials: false
+          sparse-checkout: audio/simpleaudiosample
       - name: Validate and adapt the pinned reference source (not a product driver)
         run: python driver/prepare_reference.py wdk-reference
       - uses: microsoft/setup-msbuild@v2
