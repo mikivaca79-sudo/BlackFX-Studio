@@ -60,7 +60,7 @@ Settings prepare(const BfxParams& p,double fs,uint32_t channels) noexcept {
         s.cs[10]=filter(true,110,clamp(p.bass,-12,12,0),.707,fs);
         s.cs[11]=filter(false,3800,clamp(p.clarity,-12,12,0),.65,fs);
         if(p.flags&BFX_HEADROOM){
-            double highest=0;
+            double highest=std::max({0.0,transfer(s.cs,0,fs),transfer(s.cs,fs*.499999,fs)});
             for(int i=0;i<256;i++){
                 double f=20*std::pow((fs*.495)/20.0,i/255.0);
                 highest=std::max(highest,transfer(s.cs,f,fs));
@@ -73,6 +73,7 @@ Settings prepare(const BfxParams& p,double fs,uint32_t channels) noexcept {
     s.compressor=!bypass && (p.flags&BFX_COMPRESS);
     s.threshold=clamp(p.threshold,-48,0,-18);
     s.ratio=clamp(p.ratio,1,12,2);
+    s.compressor=s.compressor&&s.ratio>1;
     s.attack=std::exp(-1.0/(fs*.001*clamp(p.attack_ms,1,100,10)));
     s.release=std::exp(-1.0/(fs*.001*clamp(p.release_ms,20,1000,150)));
     s.ceiling=amp(clamp(p.ceiling,-6,-.1,-1));
@@ -148,15 +149,14 @@ struct Engine {
     const uint32_t fs,ch,transition;
     Bank banks[2];int active=0;
     uint32_t remain=0;
-    Settings pending{};bool pending_valid=false;
+    Settings pending{};bool pending_valid=false,processed=false;
     Limiter limiter;
     Engine(uint32_t r,uint32_t c):fs(r),ch(c),transition(std::max(1u,uint32_t(r*.025))),limiter(r) {
         BfxParams p{};bfx_defaults(&p);banks[0].load(prepare(p,r,c));banks[1]=banks[0];
     }
     void configure(Settings s,bool immediate) noexcept {
         if(immediate){
-            // Used at start, before any audio. Clear filter histories; limiter
-            // remains continuous if invoked during processing (host must not do so).
+            // Only allowed at startup, before any audio has reached the limiter.
             banks[active].load(s);banks[1-active]=banks[active];remain=0;pending_valid=false;
         }else if(remain){
             pending=s;pending_valid=true;
@@ -165,6 +165,7 @@ struct Engine {
         }
     }
     void process(float* data,uint32_t frames,BfxMeters* m) noexcept {
+        if(frames)processed=true;
         double pl=0,pr=0,sl=0,sr=0,lg=1,cg=1;uint32_t invalid=0;
         for(uint32_t i=0;i<frames;i++){
             // WAV input is nominally [-1,1]. Contain malformed floats.
@@ -183,7 +184,12 @@ struct Engine {
                 // Never exceed the stricter requested ceiling during transfer.
                 ceiling=std::min(a.p.ceiling,b.p.ceiling);
                 cg=std::min(cg,b.compression);
-                if(--remain==0){active=1-active;}
+                if(--remain==0){
+                    active=1-active;
+                    // Start the next precomputed transition at a precise sample
+                    // boundary; its timing is independent of WASAPI block size.
+                    if(pending_valid){pending_valid=false;configure(pending,false);}
+                }
             }
             if(!std::isfinite(x)||!std::isfinite(y)){x=y=0;invalid++;}
             limiter.tick(x,y,ceiling);
@@ -191,8 +197,6 @@ struct Engine {
             data[i*ch]=float(x);if(ch==2)data[i*ch+1]=float(y);
             pl=std::max(pl,std::abs(x));pr=std::max(pr,std::abs(y));sl+=x*x;sr+=y*y;
         }
-        // Apply latest queued settings only at block boundary, not inside a sample.
-        if(!remain && pending_valid){pending_valid=false;configure(pending,false);}
         if(m)*m={float(pl),float(pr),float(std::sqrt(sl/std::max(1u,frames))),float(std::sqrt(sr/std::max(1u,frames))),
                   float(-decibels(lg)),float(-decibels(cg)),invalid,frames};
     }
@@ -213,7 +217,9 @@ void* bfx_create(uint32_t r,uint32_t c){
 void bfx_destroy(void* h){delete static_cast<Engine*>(h);}
 int bfx_configure(void* h,const BfxParams* p,int immediate){
     if(!h||!p||p->size!=sizeof(BfxParams))return -1;
-    auto* e=static_cast<Engine*>(h);e->configure(prepare(*p,e->fs,e->ch),immediate!=0);return 0;
+    auto* e=static_cast<Engine*>(h);
+    if(immediate&&e->processed)return -1;
+    e->configure(prepare(*p,e->fs,e->ch),immediate!=0);return 0;
 }
 int bfx_process(void* h,float* data,uint32_t frames,BfxMeters* m){
     if(!h||(!data&&frames)||frames>65536)return -1;

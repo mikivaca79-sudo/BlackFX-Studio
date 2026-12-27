@@ -1,0 +1,38 @@
+name: BlackFX Virtual Endpoint Research Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'driver/**'
+      - '.github/workflows/driver-reference-check.yml'
+permissions:
+  contents: read
+jobs:
+  compile-only:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/Windows-driver-samples
+          ref: bc620750290b6bd463a8168ade5e54255ab9cac7
+          path: wdk-reference
+          persist-credentials: false
+      - name: Validate and adapt the pinned reference source (not a product driver)
+        run: python driver/prepare_reference.py wdk-reference
+      - uses: microsoft/setup-msbuild@v2
+      - uses: NuGet/setup-nuget@v2
+      - name: Restore pinned Microsoft WDK and SDK packages
+        working-directory: wdk-reference
+        run: nuget restore packages.config -PackagesDirectory packages -NonInteractive
+      - name: Compile x64 release reference; never install or distribute
+        working-directory: wdk-reference
+        shell: pwsh
+        run: |
+          msbuild audio/simpleaudiosample/SimpleAudioSample.sln /m /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off /p:EnableInf2Cat=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $image = Get-ChildItem audio/simpleaudiosample -Recurse -Filter BlackFXAudio.sys
+          if (-not $image) { throw "Expected BlackFXAudio.sys was not built" }
+          Write-Host "Compiled reference only. No installer, no signed package, no upload."

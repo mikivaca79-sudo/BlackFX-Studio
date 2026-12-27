@@ -32,6 +32,7 @@ BFX_API uint32_t bfx_abi(void);
 BFX_API void bfx_defaults(BfxParams* p);
 BFX_API void* bfx_create(uint32_t rate, uint32_t channels);
 BFX_API void bfx_destroy(void* h);
+// immediate is accepted only before the first nonempty process call.
 BFX_API int bfx_configure(void* h, const BfxParams* p, int immediate);
 BFX_API int bfx_process(void* h, float* samples, uint32_t frames, BfxMeters* meters);
 BFX_API uint32_t bfx_latency(void* h);

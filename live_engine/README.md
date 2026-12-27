@@ -28,8 +28,8 @@ no es compatible con el equipo objetivo. No lo usaremos como atajo.
   compartida en otro endpoint render candidato a salida física. La ruta
   se rechaza si son iguales, si no se obtiene identidad PnP o si el
   formato inicial no es 48 kHz estéreo float32.
-- Los identificadores de contrato previstos, **aún no implementados por un
-  driver**, son hardware ID `ROOT\BLACKFX_AUDIO` y servicio
+- Los identificadores de contrato de la adaptación de referencia, **aún
+  no instalable ni validada**, son hardware ID `ROOT\BLACKFX_AUDIO` y servicio
   `BlackFXAudio`. Se comprueba la cadena de padres PnP y no únicamente el
   nombre mostrado. La salida física candidata se comprueba mediante
   coincidencia conservadora de buses HDAUDIO/INTELAUDIO/USB/Bluetooth.
@@ -40,20 +40,20 @@ no es compatible con el equipo objetivo. No lo usaremos como atajo.
 - `live_buffer.h`: cola acotada, prellenado y fade-in, política de
   pérdida ante overflow, silencio ante underrun, reinicio discontinuidad,
   interpolación lineal para deriva de relojes (±2000 ppm). El objetivo
-  inicial es 30 ms de cola; el DSP añade 3 ms y Windows añade sus propios
+  inicial es 30 ms de reserva después de cada petición de render; el DSP añade 3 ms y Windows añade sus propios
   buffers. No afirmamos latencia total baja hasta medirla en un equipo.
 - `live_api.h`: API de una hebra que permite actualizar el DSP durante
-  una sesión, obtener métricas por bloque y cerrar/liberar recursos.
+  una sesión, obtener métricas pre/post reales por bloque (ABI live 2, inicializar size) y cerrar/liberar recursos.
   No hay entrada de micrófono, almacenamiento de audio, telemetría,
   red, manipulación de registro de audio ni cambios de dispositivo
   predeterminado. El módulo no está habilitado en la interfaz pública.
 - `live_tests.cpp`: prueba cola, discontinuidad, transición de silencio,
-  overflow, datos no finitos, dos signos de deriva sintética 500 ppm y
+  overflow, datos no finitos, deriva sintética ±500/±1000 ppm, tamaños de bloque variables, medidores reales y
   rechazo de endpoints iguales/IDs inválidos. Las pruebas no prueban audio
   en una ruta de hardware real y no instalan ningún controlador.
 
 ## Puerta para el controlador
-El driver virtual no se ha creado ni firmado aún. Se desarrollará sobre
+Existe un experimento de adaptación de referencia en [driver/](../driver/README.md), no firmado ni validado. Se desarrolla sobre
 las APIs de WDK/PortCls/WaveRT con referencias oficiales (SysVAD o Simple
 Audio Sample como referencia, jamás distribuir la muestra como driver
 final). Debe exponer un único endpoint de reproducción silencioso aislado,
@@ -96,3 +96,5 @@ ctest --test-dir build/live -C Release --output-on-failure -V
 La CI de esta rama compila la biblioteca y ejecuta tests, **no publica un
 EXE que aparenta funcionar globalmente sin el driver**. La preview v5.0
 existente se mantiene intacta.
+
+Ver [auditoría y plan de ingeniería](AUDITORIA_Y_PLAN.md).

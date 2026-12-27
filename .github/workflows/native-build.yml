@@ -33,6 +33,7 @@ jobs:
       - name: Python bridge, WAV and GUI tests
         run: python -m unittest discover -s tests -v
       - name: Build self-contained Windows EXE
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           python -m pip install pyinstaller==6.22.3
@@ -40,12 +41,14 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name BlackFXNative --version-file version_info.txt --add-binary "build/native/Release/blackfx_engine.dll;." main.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify packaged engine and GUI startup
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $p=Start-Process -FilePath 'dist/BlackFXNative.exe' -ArgumentList '--smoke-test' -PassThru
           if (!$p.WaitForExit(30000)) { $p.Kill(); throw 'Smoke test timed out' }
           if ($p.ExitCode -ne 0) { throw "Smoke test exit $($p.ExitCode)" }
       - name: Build standard-user installer (no driver or external audio package)
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -54,6 +57,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path 'dist/BlackFXNative_Setup.exe')) { throw 'Missing installer' }
       - name: SHA256 checksums
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           Get-ChildItem dist -Filter *.exe | ForEach-Object {
@@ -61,6 +65,7 @@ jobs:
             "$sum  $($_.Name)"
           } | Out-File dist/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: BlackFX-Native-Windows-x64
           path: |
@@ -70,7 +75,7 @@ jobs:
             native_studio/INVESTIGACION.md
           if-no-files-found: error
   native-release:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs: windows-native
     runs-on: ubuntu-latest
     permissions:

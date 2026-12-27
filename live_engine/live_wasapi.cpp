@@ -1,6 +1,8 @@
 #define BFX_EXPORTS
 #include "live_api.h"
 #include "live_buffer.h"
+#include "signal_meter.h"
+uint32_t bfx_live_abi(void){return BFX_LIVE_ABI;}
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -29,7 +31,12 @@ bool equalid(const wchar_t* a,const wchar_t* b){return a&&b&&_wcsicmp(a,b)==0;}
 
 bool dev_property(DEVINST node,ULONG prop,wchar_t* value,ULONG bytes,ULONG type){
     ULONG found=0;std::memset(value,0,bytes);
-    return CM_Get_DevNode_Registry_PropertyW(node,prop,&found,value,&bytes,0)==CR_SUCCESS && found==type;
+    const ULONG capacity=bytes;
+    if(CM_Get_DevNode_Registry_PropertyW(node,prop,&found,value,&bytes,0)!=CR_SUCCESS||found!=type
+        ||!bytes||bytes>capacity||bytes%sizeof(wchar_t))return false;
+    const ULONG chars=bytes/sizeof(wchar_t);
+    // Refuse malformed or unterminated registry data.
+    return value[chars-1]==0&&(type!=REG_MULTI_SZ||(chars>=2&&value[chars-2]==0));
 }
 bool multi_contains(const wchar_t* data,size_t size,const wchar_t* wanted){
     for(size_t i=0;i<size&&data[i];){
@@ -82,11 +89,11 @@ bool is_render(IMMDevice* d){
     return SUCCEEDED(hr)&&flow==eRender;
 }
 bool float_stereo_48(const WAVEFORMATEX* f){
-    if(!f||f->nSamplesPerSec!=rate||f->nChannels!=channels||f->wBitsPerSample!=32||f->nBlockAlign!=8)return false;
+    if(!f||f->nSamplesPerSec!=rate||f->nChannels!=channels||f->wBitsPerSample!=32||f->nBlockAlign!=8||f->nAvgBytesPerSec!=rate*8)return false;
     if(f->wFormatTag==WAVE_FORMAT_IEEE_FLOAT)return true;
     if(f->wFormatTag!=WAVE_FORMAT_EXTENSIBLE||f->cbSize<22)return false;
     const auto* e=reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f);
-    return IsEqualGUID(e->SubFormat,ieee_float);
+    return IsEqualGUID(e->SubFormat,ieee_float)&&e->Samples.wValidBitsPerSample==32&&e->dwChannelMask==3;
 }
 struct Live {
     IMMDeviceEnumerator* en=nullptr;
@@ -96,11 +103,14 @@ struct Live {
     HANDLE cap_event=nullptr,out_event=nullptr,mmcss=nullptr;
     bool com=false,capturing=false,rendering=false,failed=false;
     HRESULT last=S_OK;
-    UINT32 out_capacity=0;
-    blackfx::LiveBuffer fifo{8192,1440};
+    UINT32 out_capacity=0,cap_capacity=0;
+    ULONGLONG last_render_progress=0;
+    blackfx::LiveBuffer fifo{16384,1440};
     std::vector<float> output;
     void* dsp=nullptr;
     BfxMeters meter{};
+    blackfx::SignalMeter input_meter{};
+    uint64_t captured_frames=0,silent_capture_frames=0,rendered_frames=0;
     void stop_streams() noexcept {
         if(rendering&&render){render->Stop();rendering=false;}
         if(capturing&&capture){capture->Stop();capturing=false;}
@@ -124,9 +134,15 @@ struct Live {
         for(unsigned packet=0;n&&packet<64;packet++){
             BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
             if(!ok(cap->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr)))return false;
+            if(last==AUDCLNT_S_BUFFER_EMPTY||!frames)break;
+            if(frames>cap_capacity||(!bytes&&!(flags&AUDCLNT_BUFFERFLAGS_SILENT))){
+                cap->ReleaseBuffer(frames);last=E_UNEXPECTED;return false;
+            }
             if(flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)fifo.reset();
             fifo.push(flags&AUDCLNT_BUFFERFLAGS_SILENT?nullptr:reinterpret_cast<const float*>(bytes),frames);
             if(!ok(cap->ReleaseBuffer(frames)))return false;
+            captured_frames+=frames;
+            if(flags&AUDCLNT_BUFFERFLAGS_SILENT)silent_capture_frames+=frames;
             if(!ok(cap->GetNextPacketSize(&n)))return false;
         }
         return true;
@@ -134,18 +150,30 @@ struct Live {
     bool push_render(){
         UINT32 pad=0;
         if(!ok(render->GetCurrentPadding(&pad)))return false;
-        if(pad>=out_capacity)return true;
+        if(pad>out_capacity){last=E_UNEXPECTED;return false;}
+        if(pad==out_capacity){
+            // Capture may legitimately be silent; a render clock that stops
+            // consuming frames is a different condition. Fail closed.
+            if(GetTickCount64()-last_render_progress>1500){last=HRESULT_FROM_WIN32(ERROR_TIMEOUT);return false;}
+            return true;
+        }
         const UINT32 n=out_capacity-pad;
         fifo.pull(output.data(),n);
+        input_meter=blackfx::SignalMeter::stereo(output.data(),n);
         if(bfx_process(dsp,output.data(),n,&meter)!=0){last=E_FAIL;return false;}
         BYTE* bytes=nullptr;
         if(!ok(out->GetBuffer(n,&bytes)))return false;
+        if(!bytes){out->ReleaseBuffer(n,AUDCLNT_BUFFERFLAGS_SILENT);last=E_UNEXPECTED;return false;}
         std::memcpy(bytes,output.data(),size_t(n)*channels*sizeof(float));
-        return ok(out->ReleaseBuffer(n,0));
+        if(!ok(out->ReleaseBuffer(n,0)))return false;
+        last_render_progress=GetTickCount64();rendered_frames+=n;
+        return true;
     }
     void stats(BfxLiveStats* s){
         if(!s)return;
-        *s={meter,fifo.fill(),fifo.target(),fifo.dropped(),fifo.underruns(),fifo.discontinuities(),float(fifo.ratio()),last};
+        *s={sizeof(BfxLiveStats),meter,fifo.fill(),fifo.target(),fifo.dropped(),fifo.underruns(),fifo.discontinuities(),float(fifo.ratio()),last,
+            captured_frames,silent_capture_frames,rendered_frames,
+            input_meter.peak_l,input_meter.peak_r,input_meter.rms_l,input_meter.rms_r};
     }
 };
 }
@@ -167,8 +195,8 @@ void* bfx_live_open(const wchar_t* source_id,const wchar_t* sink_id,int32_t* err
     }
     LPWSTR s=nullptr,d=nullptr;
     hr=a->source->GetId(&s);if(SUCCEEDED(hr))hr=a->sink->GetId(&d);
-    const bool same=equalid(s,d);CoTaskMemFree(s);CoTaskMemFree(d);
-    if(FAILED(hr)||same){a->last=FAILED(hr)?hr:E_ACCESSDENIED;return fail();}
+    const bool same=equalid(s,d),valid=s&&*s&&d&&*d;CoTaskMemFree(s);CoTaskMemFree(d);
+    if(FAILED(hr)||same||!valid){a->last=FAILED(hr)?hr:E_ACCESSDENIED;return fail();}
     const auto src=classify(a->source),dst=classify(a->sink);
     // This cannot replace driver signing verification by the future installer.
     // If the PnP ancestry is absent/unrecognized, stop instead of capturing.
@@ -190,8 +218,10 @@ void* bfx_live_open(const wchar_t* source_id,const wchar_t* sink_id,int32_t* err
     if(!a->cap_event||!a->out_event){a->last=HRESULT_FROM_WIN32(GetLastError());return fail();}
     if(!a->ok(a->capture->SetEventHandle(a->cap_event))||!a->ok(a->render->SetEventHandle(a->out_event))||
        !a->ok(a->capture->GetService(IID_PPV_ARGS(&a->cap)))||!a->ok(a->render->GetService(IID_PPV_ARGS(&a->out)))||
-       !a->ok(a->render->GetBufferSize(&a->out_capacity)))return fail();
-    if(!a->out_capacity||a->out_capacity>65536){a->last=E_INVALIDARG;return fail();}
+       !a->ok(a->render->GetBufferSize(&a->out_capacity))||!a->ok(a->capture->GetBufferSize(&a->cap_capacity)))return fail();
+    // Bound memory/latency and guarantee a large request plus reserve fits.
+    // A driver requiring larger buffers needs a separately validated policy.
+    if(!a->out_capacity||a->out_capacity>4800||!a->cap_capacity||a->cap_capacity>8192){a->last=E_INVALIDARG;return fail();}
     try{a->output.resize(size_t(a->out_capacity)*channels);}catch(...){a->last=E_OUTOFMEMORY;return fail();}
     a->dsp=bfx_create(rate,channels);if(!a->dsp){a->last=E_OUTOFMEMORY;return fail();}
     // Start both streams on this thread; no changes to the default endpoint.
@@ -202,6 +232,7 @@ void* bfx_live_open(const wchar_t* source_id,const wchar_t* sink_id,int32_t* err
     a->capturing=true;
     if(!a->ok(a->render->Start()))return fail();
     a->rendering=true;
+    a->last_render_progress=GetTickCount64();
     if(error)*error=S_OK;
     return a;
 }
@@ -209,7 +240,7 @@ int bfx_live_update(void* h,const BfxParams* params){
     auto* a=static_cast<Live*>(h);return a&&!a->failed?bfx_configure(a->dsp,params,0):-1;
 }
 int bfx_live_pump(void* h,uint32_t timeout_ms,BfxLiveStats* stats){
-    auto* a=static_cast<Live*>(h);if(!a||a->failed)return -1;
+    auto* a=static_cast<Live*>(h);if(!a||a->failed||(stats&&stats->size!=sizeof(BfxLiveStats)))return -1;
     HANDLE events[]={a->cap_event,a->out_event};
     DWORD reason=WaitForMultipleObjects(2,events,FALSE,std::min(250u,timeout_ms));
     if(reason==WAIT_FAILED){a->last=HRESULT_FROM_WIN32(GetLastError());return a->abort(stats);}

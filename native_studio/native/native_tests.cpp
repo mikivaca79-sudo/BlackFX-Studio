@@ -89,6 +89,35 @@ void continuity(){
         }
     }
 }
+void transition_timing(){
+    Core a,b;
+    a.config();b.config();
+    auto start=sine(2048,2,137,.3);
+    auto start2=start;a.process(start);b.process(start2);
+    // Immediate retune after playback starts is invalid: filter reset while
+    // the lookahead buffer still contains old audio would cause discontinuity.
+    a.p.gain[3]=11;
+    check(bfx_configure(a.h,&a.p,1)!=0,"reject immediate retune during playback");
+    b.p=a.p;a.config(false);b.config(false);
+    a.p.gain[3]=-10;b.p=a.p;a.config(false);b.config(false);
+    auto v=sine(6000,2,250,.2),w=v;
+    a.process(v,2,64);b.process(w,2,4096);
+    check(v==w,"queued transition timing invariant to block size");
+}
+void measured_response(){
+    for(unsigned fs:{44100u,48000u,96000u}){
+        for(double f:{40.,125.,1000.,4000.,12000.}){
+            Core c(fs);c.p.gain[0]=4;c.p.gain[5]=-6;c.p.gain[8]=3;
+            c.p.bass=3;c.p.clarity=-2;c.config();
+            float hz=float(f),pred=0;
+            check(bfx_response(&c.p,fs,&hz,&pred,1,nullptr)==0,"response prediction");
+            auto v=sine(fs,2,f,.03,fs);const auto orig=rms(v,fs);
+            c.process(v);
+            double err=20*std::log10(rms(v,fs)/orig)-pred;
+            check(std::abs(err)<.10,"measured response matches prediction within 0.10 dB");
+        }
+    }
+}
 void benchmark(){
     Core c;c.p.flags=BFX_COMPRESS;c.p.master=70;c.p.bass=6;c.p.clarity=4;
     for(int i=0;i<10;i++)c.p.gain[i]=i%2?5:-5;
@@ -102,5 +131,5 @@ void benchmark(){
     check(elapsed<1024000./48000,"realtime budget on runner");
 }
 }
-int main(){check(bfx_abi()==1,"ABI");identity();response();stereo();limiter();invalid();continuity();benchmark();
-std::cout<<"PASS 7 native test groups (identity, EQ, stereo, dynamics, malformed input, stress, performance).\n";}
+int main(){check(bfx_abi()==1,"ABI");identity();response();stereo();limiter();invalid();continuity();transition_timing();measured_response();benchmark();
+std::cout<<"PASS 9 native test groups (identity, EQ, stereo, dynamics, malformed input, stress, transition timing, response measurements, performance).\n";}
