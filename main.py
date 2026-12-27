@@ -1,22 +1,25 @@
 """BlackFX Studio 4.0 Direct — user interface and managed APO controller."""
 import argparse, json, logging, math, os, sys, time, tempfile, tkinter as tk
+import threading, queue
 from tkinter import ttk, messagebox as dialogs, simpledialog
 from dataclasses import asdict
 from pathlib import Path
 import webbrowser
 from controls import Fader,BG,PANEL,PANEL2,LINE,TEXT,SUB,ACCENT,DANGER
 from engine import State,FREQS,DEFAULT_Q,HOME,load_settings,save_settings,headroom_db,response,preamp_db
-from apo_backend import Backend,locate,IntegrationError
+from apo_backend import Backend,locate,installation,IntegrationError
 from presets import PRESETS
+from windows_endpoint import output as default_output
+from integration import command as integration_command
 
-URL="https://sourceforge.net/projects/equalizerapo/"
-VERSION="4.0 Direct"
+URL="https://github.com/mikivaca79-sudo/BlackFX-Studio/releases/tag/v4.1.0-unified"
+VERSION="4.1 Unified"
 def fmtfreq(f):return f"{f/1000:g}k" if f>=1000 else f"{f:g}"
 
 class App(tk.Tk):
     def __init__(self,backend=None,settings_path=None):
         super().__init__()
-        self.title("BlackFX Studio 4.0 Direct")
+        self.title("BlackFX Studio 4.1 Unified")
         self.geometry(f"{min(1190,self.winfo_screenwidth()-50)}x{min(765,self.winfo_screenheight()-80)}")
         self.minsize(860,560);self.configure(bg=BG)
         self.settings_path=settings_path
@@ -25,6 +28,8 @@ class App(tk.Tk):
         self._syncing=False;self.pending=None;self.test_job=None;self.closing=False;self.selected=0
         self.last_error="";self.profile=tk.StringVar(value="Personalizado")
         self.status=tk.StringVar(value="Buscando motor…");self.detail=tk.StringVar(value="")
+        self.output_text=tk.StringVar(value="Consultando salida de Windows…")
+        self.output_queue=queue.Queue(maxsize=1);self.endpoint_job=None;self.endpoint_busy=False;self.output_info=None
         self.protection=tk.StringVar();self.selected_text=tk.StringVar()
         self.band_vars=[tk.DoubleVar(value=g) for g in self.model.gains]
         self.fxvars={k:tk.DoubleVar(value=getattr(self.model,k)) for k in ("bass","clarity","preamp","master","width","balance")}
@@ -33,6 +38,7 @@ class App(tk.Tk):
         self.freq_edit=tk.StringVar(value=str(int(self.model.freqs[0])))
         self.q_edit=tk.StringVar(value=f"{self.model.qs[0]:g}")
         self.configure_style();self.build();self.refresh()
+        self.poll_output()
         if auto_start and self.attached and not self.enabled:self.after(350,lambda:self.toggle() if not self.enabled and self.attached else None)
         self.protocol("WM_DELETE_WINDOW",self.close)
     def configure_style(self):
@@ -67,11 +73,11 @@ class App(tk.Tk):
         brand=tk.Frame(head,bg=BG);brand.pack(side="left")
         self.label(brand,"BLACK",font=("Segoe UI",25,"bold"),bg=BG).pack(side="left")
         self.label(brand,"FX",font=("Segoe UI",25,"bold"),bg=BG,fg=ACCENT).pack(side="left")
-        self.label(brand,"  STUDIO  /  DIRECT",bg=BG,fg=SUB,font=("Segoe UI",10,"bold")).pack(side="left",pady=(7,0))
+        self.label(brand,"  STUDIO  /  4.1",bg=BG,fg=SUB,font=("Segoe UI",10,"bold")).pack(side="left",pady=(7,0))
         self.power=self.button(head,"ACTIVAR",self.toggle,True);self.power.pack(side="right")
         statusbox=tk.Frame(head,bg=BG);statusbox.pack(side="right",padx=15)
         self.label(statusbox,textvariable=self.status,bg=BG,fg=ACCENT,font=("Segoe UI",11,"bold"),anchor="e").pack(fill="x")
-        self.label(statusbox,"Windows Audio  ·  modo directo",bg=BG,fg=SUB,font=("Segoe UI",9),anchor="e").pack(fill="x")
+        self.label(statusbox,textvariable=self.output_text,bg=BG,fg=SUB,font=("Segoe UI",9),anchor="e",wraplength=445).pack(fill="x")
         nav=tk.Frame(self,bg=PANEL);nav.pack(fill="x",padx=20,pady=(0,8))
         self.tabs=ttk.Notebook(self,style="Direct.TNotebook");self.tabs.pack(fill="both",expand=True,padx=18,pady=(0,12))
         eqpage=tk.Frame(self.tabs,bg=BG);setup=tk.Frame(self.tabs,bg=BG)
@@ -148,19 +154,21 @@ class App(tk.Tk):
         self.check(fx,"Margen automático (estimado)",self.headroom,self.changed).pack(anchor="w")
         self.label(fx,textvariable=self.protection,fg=ACCENT,font=("Consolas",10),justify="left").pack(anchor="w",pady=(5,0))
         desc=self.panel(right,"Motor integrado")
-        self.label(desc,"Sin VB-CABLE · sin captura ni reenvío.\nEl DSP se ejecuta dentro de Windows Audio mediante Equalizer APO.",
+        self.label(desc,"Audio directo de Windows. Sin VB-CABLE ni reenvío. El motor APO se configura desde el instalador unificado.",
                    fg=SUB,justify="left",wraplength=240).pack(anchor="w")
         self.button(desc,"Ver conexión",lambda:self.tabs.select(setup)).pack(anchor="w",pady=(8,0))
         p=self.panel(setup,"Conexión de audio")
         self.label(p,textvariable=self.detail,fg=SUB,justify="left",wraplength=910).pack(anchor="w",pady=(0,10))
         b=tk.Frame(p,bg=PANEL);b.pack(fill="x")
-        self.button(b,"1. Descargar motor APO",lambda:webbrowser.open(URL)).pack(side="left",padx=(0,7))
-        self.button(b,"2. Abrir selector de dispositivos",self.configurator).pack(side="left",padx=(0,7))
-        self.button(b,"3. Integrar BlackFX",self.attach,True).pack(side="left",padx=(0,7))
+        self.button(b,"Conectar BlackFX",self.attach,True).pack(side="left",padx=(0,7))
+        self.button(b,"Reparar / instalar motor",lambda:webbrowser.open(URL)).pack(side="left",padx=(0,7))
+        self.button(b,"Configurar salida",self.configurator).pack(side="left",padx=(0,7))
         self.button(b,"Detectar",self.refresh).pack(side="left")
+        self.label(p,textvariable=self.output_text,fg=ACCENT,wraplength=850,justify="left").pack(anchor="w",pady=(10,2))
+        self.button(p,"Abrir sonido de Windows",self.open_sound).pack(anchor="w",pady=(3,4))
         self.check(p,"Activar BlackFX automáticamente al abrir",self.auto_var,self.save).pack(anchor="w",pady=(8,0))
-        self.label(p,"Una sola vez: en el instalador/selector de Equalizer APO marca los altavoces físicos que usas (solo Playback). "
-                   "Reinicia si lo solicita. Luego BlackFX aplica los filtros sin cambiar tu salida predeterminada.",
+        self.label(p,"El instalador conecta el motor. En una instalación nueva, confirma los altavoces físicos en el selector que aparece; "
+                   "no marques micrófonos ni cables. Si cambias de dispositivo, revisa el selector solo si la prueba de audio falla.",
                    fg=SUB,wraplength=920,justify="left").pack(anchor="w",pady=(12,2))
         q=self.panel(setup,"Comprobar sonido y recuperar")
         self.label(q,"Reproduce cualquier audio que tengas abierto, a un volumen moderado. La prueba reduce 12 dB durante 4 segundos y restaura el filtro anterior. "
@@ -176,6 +184,28 @@ class App(tk.Tk):
                    "El modo Direct no requiere modificar Secure Boot ni la firma de controladores.",
                    fg=SUB,wraplength=900,justify="left").pack(anchor="w")
         self.select_band(0);self.draw()
+    def poll_output(self):
+        if self.closing:return
+        try:
+            info=self.output_queue.get_nowait();self.output_info=info;self.endpoint_busy=False
+            message=info.name
+            if info.likely_virtual:message += " · Selecciona una salida física en Windows"
+            self.output_text.set(message)
+        except queue.Empty:pass
+        if not self.endpoint_busy:
+            self.endpoint_busy=True
+            def worker():
+                try:info=default_output()
+                except Exception as exc:
+                    from windows_endpoint import Output
+                    info=Output("No se pudo consultar la salida",error=str(exc))
+                self.output_queue.put(info)
+            threading.Thread(target=worker,daemon=True).start()
+        self.endpoint_job=self.after(3500,self.poll_output)
+    def open_sound(self):
+        if os.name=="nt":
+            try:os.startfile("ms-settings:sound")
+            except OSError as exc:self.fail(exc)
     def select_band(self,i):
         self.selected=i;self.selected_text.set(f"Banda {i+1:02d}")
         self.freq_edit.set(f"{self.model.freqs[i]:g}");self.q_edit.set(f"{self.model.qs[i]:g}")
@@ -288,16 +318,20 @@ class App(tk.Tk):
                 self.attached=self.backend.status()
                 if self.attached:
                     mode=self.backend.mode()
-                    self.enabled=mode=="enabled" or mode=="test"
-                    self.status.set("Prueba interrumpida" if mode=="test" else "Filtros enviados" if self.enabled else "Motor conectado")
-                    self.detail.set(f"Integración lista: {self.backend.root}\nUsa Activar y la prueba −12 dB. La presencia del archivo no demuestra que el APO esté procesando todavía.")
+                    if mode=="test" and not self.test_job:
+                        self.backend.disable();mode="disabled"
+                        self.last_error="Se restauró una prueba interrumpida."
+                    if mode!="test":self.enabled=mode=="enabled"
+                    self.status.set("Prueba −12 dB" if mode=="test" else "Filtros enviados" if self.enabled else "Motor conectado")
+                    self.detail.set("Integración lista. Usa la prueba −12 dB para comprobar el procesamiento real. "
+                                    "Los filtros se envían a las salidas habilitadas en el motor; no se cambia la ruta de Windows.")
                 else:
                     self.enabled=False
-                    self.status.set("APO encontrado");self.detail.set(f"Motor instalado: {self.backend.root}\nPulsa Integrar BlackFX para añadir solo nuestro archivo al final de config.txt.")
+                    self.status.set("APO encontrado");self.detail.set("Motor instalado. Pulsa Conectar BlackFX para añadir solo nuestro archivo de filtros.")
             except Exception as exc:self.attached=False;self.fail(exc)
         else:
             self.enabled=False
-            self.status.set("Motor no instalado");self.detail.set("Instala Equalizer APO desde su proyecto oficial y habilítalo en tus altavoces físicos. BlackFX no necesita VB-CABLE.")
+            self.status.set("Motor no instalado");self.detail.set("Motor no detectado. Ejecuta el instalador unificado de BlackFX para instalarlo y conectarlo.")
         self.power.configure(state="normal",text="DESACTIVAR" if self.enabled else "ACTIVAR",bg=DANGER if self.enabled else ACCENT)
     def attach(self):
         if not self.backend:self.refresh()
@@ -310,16 +344,19 @@ class App(tk.Tk):
     def configurator(self):
         if not self.backend:self.refresh()
         if not self.backend:self.tabs.select(self.setup);return
+        found=installation()
         for name in ("DeviceSelector.exe","Configurator.exe"):
-            p=self.backend.root.parent/name
+            p=(found[0] if found else self.backend.root.parent)/name
             if p.is_file() and os.name=="nt":
-                try:os.startfile(str(p));return
+                try:os.startfile(str(p),cwd=str(p.parent));return
                 except OSError as exc:self.fail(exc);return
         dialogs.showinfo("Selector","Abre Configurator o Device Selector de Equalizer APO desde el menú Inicio.",parent=self)
     def toggle(self):
         if self.enabled:self.off();return
         if not self.attached:
-            self.tabs.select(self.setup);return
+            self.tabs.select(self.setup)
+            if self.backend:self.attach()
+            if not self.attached:return
         try:
             self.backend.apply(self.model);self.enabled=True;self.save();self.refresh()
         except Exception as exc:self.fail(exc);self.tabs.select(self.setup)
@@ -346,7 +383,7 @@ class App(tk.Tk):
         try:self.backend.detach();self.enabled=False;self.save();self.refresh()
         except Exception as exc:self.fail(exc)
     def copy_diag(self):
-        text=f"BlackFX {VERSION}\nPython {sys.version}\nMotor: {self.backend.root if self.backend else 'No detectado'}\nIntegrado: {self.attached}\nActivado desde interfaz: {self.enabled}\nEstado: {self.status.get()}\n{self.detail.get()}\nÚltimo error: {self.last_error}"
+        text=f"BlackFX {VERSION}\nPython {sys.version}\nMotor: {self.backend.root if self.backend else 'No detectado'}\nIntegrado: {self.attached}\nActivado desde interfaz: {self.enabled}\nEstado: {self.status.get()}\nSalida predeterminada: {self.output_text.get()}\nError Core Audio: {self.output_info.error if self.output_info else 'Sin consulta'}\n{self.detail.get()}\nÚltimo error: {self.last_error}"
         self.clipboard_clear();self.clipboard_append(text);dialogs.showinfo("Diagnóstico","Copiado al portapapeles.",parent=self)
     def close(self):
         self.closing=True
@@ -359,22 +396,17 @@ class App(tk.Tk):
         except Exception as exc:
             if not dialogs.askyesno("BlackFX","No se pudo apagar el efecto. ¿Cerrar de todos modos?\n"+str(exc),parent=self):
                 self.closing=False;return
+        if self.endpoint_job:self.after_cancel(self.endpoint_job);self.endpoint_job=None
         self.enabled=False;self.save();self.destroy()
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument("--off",action="store_true");ap.add_argument("--detach",action="store_true");ap.add_argument("--smoke-test",action="store_true")
+    ap=argparse.ArgumentParser()
+    group=ap.add_mutually_exclusive_group()
+    for action in ("off","detach","integrate","integrate-fresh","smoke-test"):
+        group.add_argument("--"+action,action="store_const",const=action,dest="action")
     args=ap.parse_args()
     HOME.mkdir(parents=True,exist_ok=True)
     logging.basicConfig(filename=HOME/"blackfx-direct.log",level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s",encoding="utf-8")
-    if args.off or args.detach:
-        try:
-            path=locate()
-            if not path:return 2
-            b=Backend(path)
-            if args.detach:b.detach()
-            elif b.status():b.disable()
-            return 0
-        except Exception:logging.exception("Recuperación");return 1
     handle=None
     try:
         if os.name=="nt":
@@ -386,8 +418,11 @@ def main():
             handle=k.CreateMutexW(None,False,"Local\\BlackFXDirect4")
             if not handle:raise OSError("No se pudo crear instancia única")
             if ctypes.get_last_error()==183:
-                root=tk.Tk();root.withdraw();dialogs.showinfo("BlackFX","BlackFX Direct ya está abierto.");root.destroy();return 0
-        if args.smoke_test:
+                if args.action:return 3
+                root=tk.Tk();root.withdraw();dialogs.showinfo("BlackFX","BlackFX Studio ya está abierto.");root.destroy();return 0
+        if args.action in ("off","detach","integrate","integrate-fresh"):
+            return integration_command(args.action)
+        if args.action=="smoke-test":
             with tempfile.TemporaryDirectory() as d:
                 p=Path(d);(p/"config.txt").write_text("# smoke test\n",encoding="utf-8")
                 b=Backend(p,p/"backup");b.attach()

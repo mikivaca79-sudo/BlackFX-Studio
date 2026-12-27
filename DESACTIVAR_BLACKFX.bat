@@ -1,10 +1,10 @@
 @echo off
 cd /d "%~dp0"
 echo Cierra primero todas las ventanas de BlackFX Direct.
-if exist "BlackFXDirect.exe" (
- BlackFXDirect.exe --off
-) else if exist "dist\BlackFXDirect.exe" (
- dist\BlackFXDirect.exe --off
+if exist "BlackFXStudio.exe" (
+ BlackFXStudio.exe --off
+) else if exist "dist\BlackFXStudio.exe" (
+ dist\BlackFXStudio.exe --off
 ) else (
  python main.py --off
 )

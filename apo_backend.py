@@ -12,27 +12,40 @@ HEADER=b"# BlackFX Direct 4.0 | managed file; do not hand-edit"
 BLOCK=b"\n".join((BEGIN,b"Device: all",b"Stage: post-mix",b"Channel: all",b"Include: "+FILE.encode(),END))
 class IntegrationError(RuntimeError):pass
 
-def locate():
-    """Read known registry install path, then the default Program Files location."""
+def installation():
+    """Return (engine location, config location), validating the actual DLL."""
     if platform.system()!="Windows":return None
-    paths=[]
     import winreg
+    default_dirs=[]
+    for key in ("ProgramW6432","ProgramFiles","ProgramFiles(x86)"):
+        if os.environ.get(key):
+            default_dirs.append(Path(os.environ[key])/"EqualizerAPO")
     for view in (winreg.KEY_WOW64_64KEY,winreg.KEY_WOW64_32KEY):
+        values={}
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SOFTWARE\EqualizerAPO",0,winreg.KEY_READ|view) as k:
                 for key in ("ConfigPath","InstallPath"):
                     try:
                         value=winreg.QueryValueEx(k,key)[0]
-                        if isinstance(value,str):
+                        if isinstance(value,str) and value.strip():
                             p=Path(os.path.expandvars(value))
-                            paths.append(p if key=="ConfigPath" else p/"config")
+                            if p.is_absolute():values[key]=p
                     except OSError:pass
-        except OSError:pass
-    for key in ("ProgramW6432","ProgramFiles","ProgramFiles(x86)"):
-        if os.environ.get(key):paths.append(Path(os.environ[key])/"EqualizerAPO"/"config")
-    for p in paths:
-        if p.is_dir() and (p/"config.txt").is_file():return p
+        except OSError:continue
+        candidates=[values["InstallPath"]] if "InstallPath" in values else default_dirs
+        for install in candidates:
+            config=values.get("ConfigPath",install/"config")
+            if (install/"EqualizerAPO.dll").is_file() and (config/"config.txt").is_file():
+                return install,config
+    for install in default_dirs:
+        config=install/"config"
+        if (install/"EqualizerAPO.dll").is_file() and (config/"config.txt").is_file():
+            return install,config
     return None
+
+def locate():
+    found=installation()
+    return found[1] if found else None
 
 def split_block(data):
     """Return prefix/block/suffix, preserving all unrelated bytes exactly.
@@ -57,6 +70,24 @@ def split_block(data):
     elif remainder.startswith(b"\n"):end+=1
     return data[:pos],data[pos:end],data[end:]
 
+def is_factory_example(data):
+    """Only recognize the upstream standard sample, not arbitrary user filters."""
+    try:
+        lines=[line.strip() for line in data.decode("utf-8-sig").splitlines() if line.strip()]
+    except UnicodeError:
+        return False
+    if lines[:2] != ["Preamp: -6 dB","Include: example.txt"]:
+        return False
+    if len(lines)==2:
+        return True
+    if len(lines)!=3 or not lines[2].startswith("GraphicEQ:"):
+        return False
+    try:
+        points=[tuple(map(float,part.split())) for part in lines[2].split(":",1)[1].split(";")]
+        return bool(points) and all(len(pair)==2 and 20<=pair[0]<=20000 and pair[1]==0 for pair in points)
+    except ValueError:
+        return False
+
 class Backend:
     def __init__(self,root,backup_dir=None):
         self.root=Path(root);self.config=self.root/"config.txt";self.target=self.root/FILE
@@ -75,18 +106,19 @@ class Backend:
         # Exclusive creation, exact bytes.
         with backup.open("xb") as f:f.write(data)
         return backup
-    def attach(self):
+    def attach(self, fresh=False):
         if self.status():return False
         data=self.config.read_bytes()
         prefix,block,suffix=split_block(data)
         if block:return False
         self._backup(data)
+        base=(b"# BlackFX Studio: fresh motor; upstream example backed up.\n" if fresh and is_factory_example(data) else data)
         atomic_write(self.target,render(State.flat(),False))
         # Never modify external changes between read and write.
         if self.config.read_bytes()!=data:raise IntegrationError("config.txt cambió mientras se preparaba BlackFX. Reintenta.")
-        nl=b"\r\n" if b"\r\n" in data else b"\n"
-        gap=b"" if not data or data.endswith(b"\n") else nl
-        atomic_write(self.config,data+gap+BLOCK.replace(b"\n",nl)+nl)
+        nl=b"\r\n" if b"\r\n" in base else b"\n"
+        gap=b"" if not base or base.endswith(b"\n") else nl
+        atomic_write(self.config,base+gap+BLOCK.replace(b"\n",nl)+nl)
         return True
     def mode(self):
         if not self.status() or not self.target.is_file():return "disabled"
