@@ -28,6 +28,28 @@ jobs:
       - name: Restore pinned Microsoft WDK and SDK packages
         working-directory: wdk-reference
         run: nuget restore packages.config -PackagesDirectory packages -NonInteractive
+      - name: Locate WDK stamping tools
+        working-directory: wdk-reference
+        shell: pwsh
+        run: |
+          $roots = @(
+            (Join-Path $PWD 'packages'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\\10\\bin')
+          ) | Where-Object { Test-Path $_ }
+          $stamp = Get-ChildItem -Path $roots -Filter stampinf.exe -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object @{ Expression = { if ($_.Directory.Name -eq 'x86') { 0 } elseif ($_.Directory.Name -eq 'x64') { 1 } else { 2 } } }, FullName |
+            Select-Object -First 1
+          if (-not $stamp) {
+            throw 'stampinf.exe is absent from the restored WDK NuGet package and installed Windows Kits. No driver build can proceed.'
+          }
+          $toolDir = $stamp.Directory.FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $toolDir
+          Write-Host "Using WDK StampInf: $($stamp.FullName)"
+          foreach ($tool in @('stampinf.exe','Inf2Cat.exe','signtool.exe')) {
+            $found = Get-ChildItem -Path $roots -Filter $tool -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { Write-Host "$tool => $($found.FullName)" }
+            else { Write-Host "$tool => not present (not required for compile-only stage)" }
+          }
       - name: Compile x64 release reference; never install or distribute
         working-directory: wdk-reference
         shell: pwsh
